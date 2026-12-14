@@ -41,17 +41,10 @@ impl Global for Fonts {}
 /// Makes the component library's theme match the palette above.
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
-    let installed = cx.text_system().all_font_names();
-    let has = |name: &str| installed.iter().any(|f| f == name);
-
     let theme = Theme::global_mut(cx);
-    // IBM Plex when installed; otherwise the system defaults stay.
-    if has("IBM Plex Sans") {
-        theme.font_family = "IBM Plex Sans".into();
-    }
-    if has("IBM Plex Mono") {
-        theme.mono_font_family = "IBM Plex Mono".into();
-    }
+    // Both families are bundled in the binary (see `main`).
+    theme.font_family = "IBM Plex Sans".into();
+    theme.mono_font_family = "IBM Plex Mono".into();
     theme.font_size = px(14.);
     theme.radius = px(RADIUS);
     theme.radius_lg = px(CARD_RADIUS);

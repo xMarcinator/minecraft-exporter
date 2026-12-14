@@ -5,12 +5,16 @@
 
 mod style;
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use mc_exporter_config::import::{self, Installation};
+use mc_exporter_config::probe::{probe, Probe};
 use mc_exporter_config::{Config, Server, DEFAULT_PORT};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -23,9 +27,39 @@ struct Row {
     port: Entity<InputState>,
     /// Whether to ask the server for the full player list (the Query protocol).
     query_on: bool,
-    /// A query port from the config file that differs from the game port; kept as it is.
-    query_custom: Option<u16>,
+    /// Whether query uses its own port instead of the game port.
+    query_custom: bool,
+    query_port: Entity<InputState>,
+    /// The last "Test connection" for this row.
+    test: Test,
+    /// Counts tests started, so a late answer to an older test is dropped.
+    test_run: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+enum Test {
+    None,
+    Running,
+    Done(Probe),
+}
+
+/// What is wrong with one row, per field.
+#[derive(Default)]
+struct Problems {
+    name: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    query: Option<String>,
+}
+
+impl Problems {
+    fn any(&self) -> bool {
+        self.name.is_some() || self.host.is_some() || self.port.is_some() || self.query.is_some()
+    }
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|p| *p != 0)
 }
 
 enum Status {
@@ -56,6 +90,8 @@ struct Editor {
     import_error: Option<String>,
     /// Id of the row shown in the detail pane.
     selected: Option<usize>,
+    /// True while asking what to do with unsaved changes before closing.
+    confirm_close: bool,
 }
 
 impl Editor {
@@ -73,34 +109,89 @@ impl Editor {
         };
         // The theme is (re)loaded when a window opens, so the palette is applied here.
         style::apply(cx);
-        let mut this = Editor { path, rows: Vec::new(), next_id: 0, saved: saved.clone(), status, import: None, import_error: None, selected: None };
+        let mut this = Editor { path, rows: Vec::new(), next_id: 0, saved: saved.clone(), status, import: None, import_error: None, selected: None, confirm_close: false };
         for server in &saved.servers {
             this.add_row(Some(server), window, cx);
         }
         this.selected = this.rows.first().map(|r| r.id);
+
+        // Closing with unsaved changes asks first.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, cx| {
+                if !this.is_dirty(cx) {
+                    return true;
+                }
+                this.confirm_close = true;
+                this.import = None;
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+        });
         this
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.collect(cx).map(|c| c != self.saved).unwrap_or(true)
+    }
+
     fn add_row(&mut self, server: Option<&Server>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut subscriptions = Vec::new();
+        let id = self.next_id;
         let mut field = |placeholder: &'static str, value: String, cx: &mut Context<Self>| {
-            let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value));
-            // Re-render on every edit so the "unsaved changes" hint stays current.
-            subscriptions.push(cx.subscribe(&state, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-            state
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
         };
         let name = field("Name shown in Grafana", server.map(|s| s.name.clone()).unwrap_or_default(), cx);
         let host = field("IP or hostname", server.map(|s| s.host.clone()).unwrap_or_default(), cx);
         let port = field("25565", server.filter(|s| s.port != DEFAULT_PORT).map(|s| s.port.to_string()).unwrap_or_default(), cx);
         let query_on = server.is_some_and(|s| s.query_port.is_some());
-        let query_custom = server.and_then(|s| s.query_port.filter(|q| *q != s.port));
-        self.rows.push(Row { id: self.next_id, name, host, port, query_on, query_custom, _subscriptions: subscriptions });
-        self.selected = Some(self.next_id);
+        let custom = server.and_then(|s| s.query_port.filter(|q| *q != s.port));
+        let query_port = field("Same as the game port", custom.map(|p| p.to_string()).unwrap_or_default(), cx);
+
+        // Enter moves on to the next field; any edit refreshes the view and drops a stale test result.
+        let order = [name.clone(), host.clone(), port.clone(), query_port.clone()];
+        let mut subscriptions = Vec::new();
+        for (i, state) in order.iter().enumerate() {
+            let next = order.get(i + 1).filter(|_| i < 2).cloned();
+            subscriptions.push(cx.subscribe_in(state, window, move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(row) = this.rows.iter_mut().find(|r| r.id == id) {
+                        row.test = Test::None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(next) = &next {
+                        next.update(cx, |state, cx| state.focus(window, cx));
+                    }
+                }
+                _ => {}
+            }));
+        }
+        self.rows.push(Row {
+            id,
+            name,
+            host,
+            port,
+            query_on,
+            query_custom: custom.is_some(),
+            query_port,
+            test: Test::None,
+            test_run: 0,
+            _subscriptions: subscriptions,
+        });
+        self.selected = Some(id);
         self.next_id += 1;
+    }
+
+    fn select(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.selected != Some(id) {
+            for row in &mut self.rows {
+                row.test = Test::None;
+            }
+        }
+        self.selected = Some(id);
+        cx.notify();
     }
 
     /// Adds an empty server, shows it and puts the cursor in its name field.
@@ -133,23 +224,95 @@ impl Editor {
         cx.notify();
     }
 
+    /// One row as typed. Fields that do not parse fall back to their defaults; see [`Self::problems`].
+    fn server_of(&self, row: &Row, cx: &App) -> Server {
+        let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
+        let port = match text(&row.port).as_str() {
+            "" => DEFAULT_PORT,
+            p => parse_port(p).unwrap_or(DEFAULT_PORT),
+        };
+        let query_port = row.query_on.then(|| match text(&row.query_port).as_str() {
+            p if row.query_custom && !p.is_empty() => parse_port(p).unwrap_or(port),
+            _ => port,
+        });
+        Server { name: text(&row.name), host: text(&row.host), port, query_port }
+    }
+
+    /// What is wrong with each row, by row id. Rows without problems are left out.
+    fn problems(&self, cx: &App) -> HashMap<usize, Problems> {
+        let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
+        let mut names: HashMap<String, usize> = HashMap::new();
+        for row in &self.rows {
+            *names.entry(text(&row.name)).or_default() += 1;
+        }
+        let mut out = HashMap::new();
+        for row in &self.rows {
+            let (name, host, port, query) = (text(&row.name), text(&row.host), text(&row.port), text(&row.query_port));
+            let mut p = Problems::default();
+            if name.is_empty() {
+                p.name = Some("Give the server a name.".into());
+            } else if names[&name] > 1 {
+                p.name = Some("Another server already has this name.".into());
+            }
+            if host.is_empty() {
+                p.host = Some("Enter the server's IP address or hostname.".into());
+            } else if host.chars().any(char::is_whitespace) {
+                p.host = Some("A host cannot contain spaces.".into());
+            }
+            if !port.is_empty() && parse_port(&port).is_none() {
+                p.port = Some("Use a number from 1 to 65535.".into());
+            }
+            if row.query_on && row.query_custom && !query.is_empty() && parse_port(&query).is_none() {
+                p.query = Some("Use a number from 1 to 65535.".into());
+            }
+            if p.any() {
+                out.insert(row.id, p);
+            }
+        }
+        out
+    }
+
     /// The config as currently typed, or what is wrong with it.
     fn collect(&self, cx: &App) -> Result<Config, String> {
-        let mut servers = Vec::new();
+        let problems = self.problems(cx);
         for (i, row) in self.rows.iter().enumerate() {
-            let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
-            let name = text(&row.name);
-            let label = if name.is_empty() { format!("Server {}", i + 1) } else { name.clone() };
-            let port = match text(&row.port).as_str() {
-                "" => DEFAULT_PORT,
-                p => p.parse().map_err(|_| format!("{label}: port must be a number from 1 to 65535"))?,
-            };
-            let query_port = row.query_on.then(|| row.query_custom.unwrap_or(port));
-            servers.push(Server { name, host: text(&row.host), port, query_port });
+            let Some(p) = problems.get(&row.id) else { continue };
+            let name = row.name.read(cx).value().trim().to_string();
+            let label = if name.is_empty() { format!("Server {}", i + 1) } else { name };
+            let (field, message) = [("name", &p.name), ("host", &p.host), ("port", &p.port), ("query port", &p.query)]
+                .into_iter()
+                .find_map(|(f, m)| m.as_ref().map(|m| (f, m)))
+                .expect("a listed row has a problem");
+            return Err(format!("{label}, {field}: {message}"));
         }
-        let cfg = Config { servers };
+        let cfg = Config { servers: self.rows.iter().map(|row| self.server_of(row, cx)).collect() };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Pings the server as typed, off the UI thread, and shows what it answered.
+    fn test_connection(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(index) = self.rows.iter().position(|r| r.id == id) else { return };
+        let server = self.server_of(&self.rows[index], cx);
+        let row = &mut self.rows[index];
+        row.test_run += 1;
+        row.test = Test::Running;
+        let run = row.test_run;
+        let task = cx.background_spawn(async move { probe(&server, Duration::from_secs(3)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Some(row) = this.rows.iter_mut().find(|r| r.id == id) {
+                    if row.test_run == run && matches!(row.test, Test::Running) {
+                        row.test = Test::Done(result);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -164,6 +327,72 @@ impl Editor {
             },
         };
         cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key == "s" && (key.modifiers.control || key.modifiers.platform) {
+            self.save(cx);
+        } else if key.key == "escape" && (self.confirm_close || self.import.is_some()) {
+            self.confirm_close = false;
+            self.import = None;
+            self.import_error = None;
+            cx.notify();
+        }
+    }
+
+    /// The question asked when the window is closed with unsaved changes.
+    fn render_confirm_close(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialog = v_flex()
+            .w(px(460.))
+            .max_w_full()
+            .gap_2()
+            .p(px(18.))
+            .bg(color(style::SURFACE))
+            .border_1()
+            .border_color(color(style::BORDER))
+            .rounded(px(16.))
+            .shadow_lg()
+            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Save your changes?"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(color(style::TEXT_SOFT))
+                    .child("The server list has changes that are not saved yet. Closing without saving loses them."),
+            )
+            .child(
+                h_flex()
+                    .mt_3()
+                    .gap_2()
+                    .child(button("close-discard", "Discard changes", Kind::Danger, cx).on_click(cx.listener(
+                        |_, _, window, _| window.remove_window(),
+                    )))
+                    .child(div().flex_1())
+                    .child(button("close-cancel", "Cancel", Kind::Secondary, cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_close = false;
+                        cx.notify();
+                    })))
+                    .child(button("close-save", "Save and close", Kind::Primary, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.save(cx);
+                            this.confirm_close = false;
+                            // A failed save stays open and shows why.
+                            if !this.is_dirty(cx) && !matches!(this.status, Status::Error(_)) {
+                                window.remove_window();
+                            }
+                        },
+                    ))),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(gpui_kit::black().opacity(0.6))
+            .child(dialog)
     }
 
     fn has_server(&self, server: &Server, cx: &App) -> bool {
@@ -381,7 +610,7 @@ impl Editor {
     }
 
     /// Left column: the list of servers and the actions that add one.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, problems: &HashMap<usize, Problems>, cx: &mut Context<Self>) -> impl IntoElement {
         let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
         let mut list = v_flex().gap_2();
         for row in &self.rows {
@@ -407,10 +636,7 @@ impl Editor {
                 .py_2()
                 .rounded(px(style::CARD_RADIUS))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(id);
-                    cx.notify();
-                }));
+                .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)));
             let item = if selected {
                 item.border_2().border_color(color(style::ACCENT)).bg(color(style::ACCENT_TINT)).text_color(color(style::ACCENT_TEXT))
             } else {
@@ -424,6 +650,9 @@ impl Editor {
             );
             if has_query {
                 heading = heading.child(pill("Query", style::INFO_TEXT, style::INFO_TINT));
+            }
+            if problems.contains_key(&id) {
+                heading = heading.child(div().flex_none().size(px(8.)).rounded_full().bg(color(style::DANGER)));
             }
             list = list.child(item.child(heading).child(
                 div()
@@ -477,7 +706,7 @@ impl Editor {
     }
 
     /// Right column: the selected server's fields, or the empty state.
-    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(&self, problems: &HashMap<usize, Problems>, cx: &mut Context<Self>) -> AnyElement {
         let muted = color(style::TEXT_MUTED);
         let Some(row) = self.rows.iter().find(|r| Some(r.id) == self.selected) else {
             return v_flex()
@@ -522,19 +751,133 @@ impl Editor {
         let id = row.id;
         let name = row.name.read(cx).value().trim().to_string();
         let title = if name.is_empty() { "New server".to_string() } else { name };
-        let query_hint = match row.query_custom.filter(|_| row.query_on) {
-            Some(port) => format!("Uses query port {port} from the config file. The server needs enable-query=true."),
-            None => "Off: only a sample of about 12 names. On: the server needs enable-query=true.".to_string(),
+        let none = Problems::default();
+        let problem = problems.get(&id).unwrap_or(&none);
+        let label = |text: &'static str| {
+            div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(color(style::TEXT_SOFT)).child(text)
         };
-        let field = |label: &'static str, state: &Entity<InputState>, hint: &'static str, mono: bool| {
-            let input = div().child(Input::new(state).h_10().bg(color(style::SURFACE)));
+        let field = |title: &'static str, state: &Entity<InputState>, hint: &'static str, error: &Option<String>, mono: bool| {
+            let input = Input::new(state).h_10().bg(color(style::SURFACE));
+            let input = match error {
+                Some(_) => div().rounded(px(style::RADIUS)).border_1().border_color(color(style::DANGER)).child(input),
+                None => div().child(input),
+            };
             let input = if mono { input.font_family(style::mono(cx)) } else { input };
-            v_flex()
-                .gap_1()
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(color(style::TEXT_SOFT)).child(label))
-                .child(input)
-                .child(div().text_size(px(13.)).text_color(muted).child(hint))
+            let below = match error {
+                Some(e) => div().text_size(px(13.)).text_color(color(style::DANGER)).child(e.clone()),
+                None => div().text_size(px(13.)).text_color(muted).child(hint),
+            };
+            v_flex().gap_1().child(label(title)).child(input).child(below)
         };
+
+        let mut query = v_flex().flex_1().min_w_0().gap_1().child(label("Player names")).child(
+            h_flex().h_10().items_center().child(
+                Checkbox::new("query")
+                    .label("Get the full list with query")
+                    .checked(row.query_on)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        if let Some(row) = this.rows.iter_mut().find(|r| r.id == id) {
+                            row.query_on = *checked;
+                            row.test = Test::None;
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+        query = query.child(
+            div()
+                .text_size(px(13.))
+                .text_color(muted)
+                .child("Off: only a sample of about 12 names. On: the server needs enable-query=true."),
+        );
+        if row.query_on {
+            query = query.child(
+                h_flex().mt_1().h_8().items_center().child(
+                    Checkbox::new("query-custom")
+                        .label("Use a different query port")
+                        .checked(row.query_custom)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            if let Some(row) = this.rows.iter_mut().find(|r| r.id == id) {
+                                row.query_custom = *checked;
+                                row.test = Test::None;
+                                if *checked {
+                                    row.query_port.update(cx, |state, cx| state.focus(window, cx));
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+            if row.query_custom {
+                query = query.child(field(
+                    "Query port",
+                    &row.query_port,
+                    "Leave empty to use the game port.",
+                    &problem.query,
+                    true,
+                ));
+            }
+        }
+
+        // The result of "Test connection".
+        let result = match &row.test {
+            Test::None => None,
+            Test::Running => Some((style::TEXT_MUTED, "Testing…".to_string(), Vec::new())),
+            Test::Done(p) => Some(match &p.status {
+                None => (
+                    style::DANGER,
+                    "No answer".to_string(),
+                    vec![format!(
+                        "{}:{} did not answer the status ping: {}",
+                        p.endpoint.0,
+                        p.endpoint.1,
+                        p.error.clone().unwrap_or_default()
+                    )],
+                ),
+                Some(st) => {
+                    let mut lines = vec![format!(
+                        "{} of {} players · version {} · {} ms",
+                        st.online,
+                        st.max,
+                        if st.version.is_empty() { "unknown" } else { st.version.as_str() },
+                        st.latency.as_millis()
+                    )];
+                    let typed = self.server_of(row, cx);
+                    if (p.endpoint.0.as_str(), p.endpoint.1) != (typed.host.as_str(), typed.port) {
+                        lines.push(format!("Its DNS record points to {}:{}.", p.endpoint.0, p.endpoint.1));
+                    }
+                    if row.query_on {
+                        lines.push(match &p.query_error {
+                            None => format!("Query works: {} player names received.", st.players.len()),
+                            Some(e) => format!("Query did not answer ({e}). Only the sample of names is available."),
+                        });
+                    }
+                    let tone = if row.query_on && p.query_error.is_some() { style::WARN_TEXT } else { style::ACCENT_TEXT };
+                    (tone, "Online".to_string(), lines)
+                }
+            }),
+        };
+        let result = result.map(|(tone, title, lines)| {
+            let mut body = v_flex().flex_1().min_w_0().gap(px(2.)).child(
+                div().font_weight(FontWeight::SEMIBOLD).text_color(color(tone)).child(title),
+            );
+            for line in lines {
+                body = body.child(div().text_size(px(13.)).text_color(color(style::TEXT_SOFT)).child(line));
+            }
+            h_flex()
+                .gap_3()
+                .items_start()
+                .px_4()
+                .py_3()
+                .rounded(px(style::CARD_RADIUS))
+                .border_1()
+                .border_color(color(style::BORDER))
+                .bg(color(style::SURFACE))
+                .child(div().flex_none().mt(px(6.)).size(px(8.)).rounded_full().bg(color(tone)))
+                .child(body)
+        });
+        let can_test = problem.host.is_none() && problem.port.is_none() && problem.query.is_none();
+        let testing = matches!(row.test, Test::Running);
 
         v_flex()
             .flex_1()
@@ -552,49 +895,39 @@ impl Editor {
                                 .child(div().text_size(px(12.)).text_color(muted).child("Server"))
                                 .child(div().truncate().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).child(title)),
                         )
-                        .child(field("Name", &row.name, "Shown as the server label in Prometheus and Grafana.", false))
-                        .child(field("Host", &row.host, "IP address or hostname of the Minecraft server.", true))
+                        .child(field("Name", &row.name, "Shown as the server label in Prometheus and Grafana.", &problem.name, false))
+                        .child(field("Host", &row.host, "IP address or hostname of the Minecraft server.", &problem.host, true))
                         .child(
                             h_flex()
                                 .gap_4()
                                 .items_start()
-                                .child(field("Port", &row.port, "The game port. Default 25565.", true).flex_1().min_w_0())
                                 .child(
-                                    v_flex()
+                                    field("Port", &row.port, "The game port. Default 25565.", &problem.port, true)
                                         .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color(style::TEXT_SOFT))
-                                                .child("Player names"),
-                                        )
-                                        .child(
-                                            h_flex().h_10().items_center().child(
-                                                Checkbox::new("query")
-                                                    .label("Get the full list with query")
-                                                    .checked(row.query_on)
-                                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                                        if let Some(row) = this.rows.iter_mut().find(|r| r.id == id) {
-                                                            row.query_on = *checked;
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                        )
-                                        .child(div().text_size(px(13.)).text_color(muted).child(query_hint)),
-                                ),
-                        ),
+                                        .min_w_0(),
+                                )
+                                .child(query),
+                        )
+                        .children(result),
                 ),
             )
             .child(
-                h_flex().flex_none().px(px(28.)).pb_5().child(
-                    button("remove", "Remove server", Kind::Danger, cx)
-                        .icon(IconName::Delete)
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
-                ),
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .px(px(28.))
+                    .pb_5()
+                    .child(
+                        button("remove", "Remove server", Kind::Danger, cx)
+                            .icon(IconName::Delete)
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("test", if testing { "Testing…" } else { "Test connection" }, Kind::Secondary, cx)
+                            .disabled(testing || !can_test)
+                            .on_click(cx.listener(move |this, _, _, cx| this.test_connection(id, cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -618,20 +951,23 @@ impl Render for Editor {
             status = status.child(div().flex_none().size(px(8.)).rounded_full().bg(color(status_color))).child(status_text);
         }
 
+        let problems = self.problems(cx);
         let import_dialog = self.import.clone().map(|step| self.render_import(&step, cx));
+        let close_dialog = self.confirm_close.then(|| self.render_confirm_close(cx));
 
         v_flex()
             .relative()
             .size_full()
             .bg(color(style::GROUND))
             .text_color(color(style::TEXT))
+            .on_key_down(cx.listener(Self::key_down))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_detail(cx)),
+                    .child(self.render_sidebar(&problems, cx))
+                    .child(self.render_detail(&problems, cx)),
             )
             .child(
                 h_flex()
@@ -657,6 +993,7 @@ impl Render for Editor {
                     .child(button("save", "Save", Kind::Primary, cx).on_click(cx.listener(|this, _, _, cx| this.save(cx)))),
             )
             .children(import_dialog)
+            .children(close_dialog)
     }
 }
 
@@ -664,6 +1001,16 @@ fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(mc_exporter_config::default_path);
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // IBM Plex ships inside the binary so the editor looks the same everywhere.
+        cx.text_system()
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf").as_slice()),
+            ])
+            .expect("bundled fonts load");
         style::apply(cx);
         let bounds = Bounds::centered(None, size(px(1000.), px(660.)), cx);
         let options = WindowOptions {
