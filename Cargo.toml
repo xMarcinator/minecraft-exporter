@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["config", "exporter"]
+# The GPUI editor is a separate package with its own lockfile, so building the
+# exporter (and its container image) never pulls in the GUI dependencies.
+exclude = ["gui"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

@@ -1,0 +1,25 @@
+# Minecraft exporter. Metrics are exposed on :9150 to the shared
+# "monitoring" network only (not published on the host).
+# The server list is a config file on the host, mounted read-only; edit it by
+# hand or with the editor in gui/. Changes apply on the next scrape.
+name: minecraft-exporter
+
+services:
+  minecraft-exporter:
+    build: .
+    image: localhost/minecraft-exporter:local
+    container_name: minecraft-exporter
+    restart: unless-stopped
+    environment:
+      MC_CONFIG: /config/servers.toml
+      MC_TIMEOUT_MS: ${MC_TIMEOUT_MS:-3000}
+    volumes:
+      # The folder (not the file) is mounted so that saves, which replace the
+      # file, are seen inside the container.
+      - ${MC_CONFIG_DIR:-$HOME/.config/minecraft-exporter}:/config:ro
+    networks:
+      - monitoring
+
+networks:
+  monitoring:
+    external: true

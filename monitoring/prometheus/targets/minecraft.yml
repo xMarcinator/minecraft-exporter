@@ -1,0 +1,8 @@
+# Minecraft exporter, reached by container name over the "monitoring" network.
+# Every scrape pings the Minecraft server, so this target is scraped once a
+# minute instead of the global 15s.
+- targets: ["minecraft-exporter:9150"]
+  labels:
+    job: minecraft
+    project: minecraft
+    __scrape_interval__: 60s

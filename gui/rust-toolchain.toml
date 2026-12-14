@@ -1,0 +1,3 @@
+[toolchain]
+# gpui 0.3 uses std APIs that are stable from Rust 1.100.
+channel = "1.100.1"

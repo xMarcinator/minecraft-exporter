@@ -1,0 +1,10 @@
+[package]
+name = "minecraft-exporter-config"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Desktop editor for the minecraft-exporter config file"
+
+[dependencies]
+mc-exporter-config = { path = "../config" }
+gpui-kit = "1"

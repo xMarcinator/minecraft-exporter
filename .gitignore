@@ -1,0 +1,13 @@
+# Rust build output (workspace and the standalone gui package)
+target/
+
+# Local settings and real server lists
+.env
+servers.toml
+*.toml.tmp
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

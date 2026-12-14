@@ -1,0 +1,8 @@
+# Copy to ~/.config/minecraft-exporter/servers.toml, or let the editor create it.
+
+[[servers]]
+name = "survival"          # the "server" label in Prometheus / Grafana
+host = "mc.example.com"
+port = 25565               # optional, default 25565
+# query_port = 25565       # optional; needs enable-query=true on the server.
+                           # Without it only a sample of names (max ~12) is exported.
