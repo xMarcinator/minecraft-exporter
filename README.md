@@ -105,11 +105,17 @@ argument). Add, change or remove servers and press **Save**; the exporter uses
 the new list from its next scrape. The editor does not talk to the exporter and
 does not need to be running.
 
-**Import from Minecraft…** lists the servers saved in the multiplayer list of
-installations it finds (the vanilla launcher's `.minecraft`, Prism Launcher,
-MultiMC, PolyMC, including Flatpak builds), and **Browse folder…** reads any
-other installation folder. An imported server is named after the installation
-(the pack / instance name), not after its label in the in-game list.
+Servers are listed on the left and the selected one is edited on the right.
+Ticking **Get the full list with query** asks the server for every player name
+on its game port; a different `query_port` already in the file is kept.
+
+**Import from Minecraft** works in two steps. First choose an installation: the
+editor finds the vanilla launcher's `.minecraft`, Prism Launcher, MultiMC and
+PolyMC instances (including Flatpak builds) that have saved servers, and
+**Browse folder…** reads any other installation folder. Then add the servers
+you want from that installation's multiplayer list. An imported server is named
+after the installation (the pack / instance name), not after its label in the
+in-game list.
 
 The editor is a separate package with its own lockfile so the exporter never
 depends on GUI libraries. GPUI needs Rust 1.100 or newer; `gui/rust-toolchain.toml`
