@@ -9,6 +9,7 @@
 //! ```
 
 pub mod import;
+pub mod probe;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

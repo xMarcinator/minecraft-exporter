@@ -15,30 +15,13 @@
 //!   MC_TIMEOUT_MS  per-server network timeout, default 3000
 
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
+use mc_exporter_config::probe::{probe, Probe, Status};
 use mc_exporter_config::{Config, Server as Target};
-
-const MAX_PACKET: usize = 4 * 1024 * 1024;
-
-#[derive(Debug, Default)]
-struct Status {
-    online: i64,
-    max: i64,
-    version: String,
-    protocol: i64,
-    players: Vec<String>,
-    latency: Duration,
-}
-
-fn bad(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
-}
 
 // ---------- config ----------
 
@@ -54,6 +37,22 @@ enum Source {
 struct FileState {
     stamp: Option<(SystemTime, u64)>,
     servers: Vec<Target>,
+    health: ConfigHealth,
+}
+
+/// How the last attempt to read the config went, for the exporter's own metrics.
+#[derive(Clone, Copy)]
+struct ConfigHealth {
+    /// False while the file on disk is invalid and an older list is in use.
+    ok: bool,
+    /// When a config was last read successfully.
+    loaded_at: Option<SystemTime>,
+}
+
+impl Default for ConfigHealth {
+    fn default() -> Self {
+        ConfigHealth { ok: true, loaded_at: None }
+    }
 }
 
 impl Source {
@@ -64,8 +63,12 @@ impl Source {
     /// Current server list. A missing file means no servers; a broken file
     /// keeps the last good list.
     fn servers(&self) -> Vec<Target> {
+        self.current().0
+    }
+
+    fn current(&self) -> (Vec<Target>, ConfigHealth) {
         let (path, state) = match self {
-            Source::Fixed(s) => return s.clone(),
+            Source::Fixed(s) => return (s.clone(), ConfigHealth::default()),
             Source::File { path, state } => (path, state),
         };
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,178 +78,27 @@ impl Source {
                 None => {
                     eprintln!("config {} is missing: no servers to watch", path.display());
                     st.servers.clear();
+                    st.health.ok = true;
                 }
                 Some(_) => match Config::load(path) {
                     Ok(cfg) => {
                         eprintln!("config {} loaded: {} server(s)", path.display(), cfg.servers.len());
                         st.servers = cfg.servers;
+                        st.health = ConfigHealth { ok: true, loaded_at: Some(SystemTime::now()) };
                     }
-                    Err(e) => eprintln!(
-                        "config {} is invalid, keeping the previous {} server(s): {e}",
-                        path.display(),
-                        st.servers.len()
-                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "config {} is invalid, keeping the previous {} server(s): {e}",
+                            path.display(),
+                            st.servers.len()
+                        );
+                        st.health.ok = false;
+                    }
                 },
             }
             st.stamp = stamp;
         }
-        st.servers.clone()
-    }
-}
-
-// ---------- Server List Ping (TCP) ----------
-
-fn write_varint(buf: &mut Vec<u8>, value: i32) {
-    let mut v = value as u32;
-    loop {
-        if v & !0x7f == 0 {
-            buf.push(v as u8);
-            return;
-        }
-        buf.push((v as u8 & 0x7f) | 0x80);
-        v >>= 7;
-    }
-}
-
-fn read_varint(r: &mut impl Read) -> io::Result<i32> {
-    let mut result = 0u32;
-    for i in 0..5 {
-        let mut b = [0u8];
-        r.read_exact(&mut b)?;
-        result |= ((b[0] & 0x7f) as u32) << (7 * i);
-        if b[0] & 0x80 == 0 {
-            return Ok(result as i32);
-        }
-    }
-    Err(bad("varint too long"))
-}
-
-fn send_packet(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
-    let mut out = Vec::with_capacity(body.len() + 5);
-    write_varint(&mut out, body.len() as i32);
-    out.extend_from_slice(body);
-    w.write_all(&out)
-}
-
-fn read_packet(r: &mut impl Read) -> io::Result<Vec<u8>> {
-    let len = read_varint(r)? as usize;
-    if len > MAX_PACKET {
-        return Err(bad("packet too large"));
-    }
-    let mut body = vec![0; len];
-    r.read_exact(&mut body)?;
-    Ok(body)
-}
-
-fn ping(host: &str, port: u16, timeout: Duration) -> io::Result<Status> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| bad("host did not resolve"))?;
-    let mut s = TcpStream::connect_timeout(&addr, timeout)?;
-    s.set_read_timeout(Some(timeout))?;
-    s.set_write_timeout(Some(timeout))?;
-    s.set_nodelay(true)?;
-
-    // Handshake (next state = status), then status request.
-    let mut hs = vec![0x00];
-    write_varint(&mut hs, -1);
-    write_varint(&mut hs, host.len() as i32);
-    hs.extend_from_slice(host.as_bytes());
-    hs.extend_from_slice(&port.to_be_bytes());
-    write_varint(&mut hs, 1);
-    send_packet(&mut s, &hs)?;
-    let start = Instant::now();
-    send_packet(&mut s, &[0x00])?;
-
-    let body = read_packet(&mut s)?;
-    let mut latency = start.elapsed();
-    let mut cur = &body[..];
-    if read_varint(&mut cur)? != 0 {
-        return Err(bad("unexpected packet id"));
-    }
-    let len = read_varint(&mut cur)? as usize;
-    let json: serde_json::Value = serde_json::from_slice(cur.get(..len).ok_or_else(|| bad("short status"))?)
-        .map_err(|e| bad(e.to_string()))?;
-
-    // Ping/pong gives a cleaner latency figure; keep the status timing if the server skips it.
-    let mut ping = vec![0x01];
-    ping.extend_from_slice(&0x4d43u64.to_be_bytes());
-    let t = Instant::now();
-    if send_packet(&mut s, &ping).is_ok() && read_packet(&mut s).is_ok() {
-        latency = t.elapsed();
-    }
-
-    let players = &json["players"];
-    Ok(Status {
-        online: players["online"].as_i64().unwrap_or(0),
-        max: players["max"].as_i64().unwrap_or(0),
-        version: json["version"]["name"].as_str().unwrap_or("").to_string(),
-        protocol: json["version"]["protocol"].as_i64().unwrap_or(0),
-        players: players["sample"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect())
-            .unwrap_or_default(),
-        latency,
-    })
-}
-
-// ---------- Query (UDP, needs enable-query=true) ----------
-
-fn cstr<'a>(cur: &mut &'a [u8]) -> io::Result<&'a [u8]> {
-    let end = cur.iter().position(|&b| b == 0).ok_or_else(|| bad("unterminated string"))?;
-    let (s, rest) = cur.split_at(end);
-    *cur = &rest[1..];
-    Ok(s)
-}
-
-fn skip(cur: &mut &[u8], n: usize) -> io::Result<()> {
-    *cur = cur.get(n..).ok_or_else(|| bad("short query reply"))?;
-    Ok(())
-}
-
-/// Full player list via the Query protocol.
-fn query_players(host: &str, port: u16, timeout: Duration) -> io::Result<Vec<String>> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| bad("host did not resolve"))?;
-    let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
-    sock.set_read_timeout(Some(timeout))?;
-    sock.connect(addr)?;
-    const SID: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
-    let mut buf = vec![0u8; 65535];
-
-    let mut req = vec![0xfe, 0xfd, 0x09];
-    req.extend_from_slice(&SID);
-    sock.send(&req)?;
-    let n = sock.recv(&mut buf)?;
-    let mut cur = &buf[..n];
-    skip(&mut cur, 5)?;
-    let token: i32 = String::from_utf8_lossy(cstr(&mut cur)?)
-        .trim()
-        .parse()
-        .map_err(|_| bad("bad challenge token"))?;
-
-    let mut req = vec![0xfe, 0xfd, 0x00];
-    req.extend_from_slice(&SID);
-    req.extend_from_slice(&token.to_be_bytes());
-    req.extend_from_slice(&[0; 4]); // padding => full stat
-    sock.send(&req)?;
-    let n = sock.recv(&mut buf)?;
-    let mut cur = &buf[..n];
-    skip(&mut cur, 5 + 11)?;
-    while !cstr(&mut cur)?.is_empty() {
-        cstr(&mut cur)?; // value
-    }
-    skip(&mut cur, 10)?; // "\x01player_\0\0"
-    let mut players = Vec::new();
-    loop {
-        let name = cstr(&mut cur)?;
-        if name.is_empty() {
-            return Ok(players);
-        }
-        players.push(String::from_utf8_lossy(name).into_owned());
+        (st.servers.clone(), st.health)
     }
 }
 
@@ -254,34 +106,18 @@ fn query_players(host: &str, port: u16, timeout: Duration) -> io::Result<Vec<Str
 
 struct Scrape {
     target: Target,
-    status: Option<Status>,
-    /// True when the name list is known to cover everyone online.
-    complete: bool,
+    probe: Probe,
 }
 
 fn scrape(t: &Target, timeout: Duration) -> Scrape {
-    let mut status = match ping(&t.host, t.port, timeout) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{}: ping {}:{} failed: {e}", t.name, t.host, t.port);
-            return Scrape { target: t.clone(), status: None, complete: false };
-        }
-    };
-    let mut complete = false;
-    if let Some(qp) = t.query_port {
-        match query_players(&t.host, qp, timeout) {
-            Ok(p) => {
-                status.players = p;
-                complete = true;
-            }
-            Err(e) => eprintln!("{}: query {}:{qp} failed: {e}", t.name, t.host),
-        }
+    let probe = probe(t, timeout);
+    if let Some(e) = &probe.error {
+        eprintln!("{}: ping {}:{} failed: {e}", t.name, probe.endpoint.0, probe.endpoint.1);
     }
-    status.players.retain(|p| !p.trim().is_empty());
-    status.players.sort();
-    status.players.dedup();
-    complete |= status.players.len() as i64 >= status.online;
-    Scrape { target: t.clone(), status: Some(status), complete }
+    if let (Some(e), Some(qp)) = (&probe.query_error, t.query_port) {
+        eprintln!("{}: query {}:{qp} failed: {e}", t.name, probe.endpoint.0);
+    }
+    Scrape { target: t.clone(), probe }
 }
 
 fn esc(v: &str) -> String {
@@ -297,12 +133,12 @@ fn render(scrapes: &[Scrape]) -> String {
         }
     };
     family(&mut o, "minecraft_up", "1 if the server answered the status ping.", &|s, o| {
-        let _ = writeln!(o, "minecraft_up{{server=\"{}\"}} {}", esc(&s.target.name), s.status.is_some() as u8);
+        let _ = writeln!(o, "minecraft_up{{server=\"{}\"}} {}", esc(&s.target.name), s.probe.status.is_some() as u8);
     });
     macro_rules! simple {
         ($name:literal, $help:literal, $val:expr) => {
             family(&mut o, $name, $help, &|s, o| {
-                if let Some(st) = &s.status {
+                if let Some(st) = &s.probe.status {
                     let f: &dyn Fn(&Status, &Scrape) -> String = &$val;
                     let _ = writeln!(o, "{}{{server=\"{}\"}} {}", $name, esc(&s.target.name), f(st, s));
                 }
@@ -318,10 +154,23 @@ fn render(scrapes: &[Scrape]) -> String {
     simple!(
         "minecraft_player_list_complete",
         "1 if minecraft_player_online lists every connected player (0 = only the server's sample; enable query).",
-        |_, s| (s.complete as u8).to_string()
+        |_, s| (s.probe.complete as u8).to_string()
+    );
+    family(
+        &mut o,
+        "minecraft_probe_duration_seconds",
+        "Time the exporter spent contacting the server, including lookups and query.",
+        &|s, o| {
+            let _ = writeln!(
+                o,
+                "minecraft_probe_duration_seconds{{server=\"{}\"}} {}",
+                esc(&s.target.name),
+                s.probe.duration.as_secs_f64()
+            );
+        },
     );
     family(&mut o, "minecraft_server_info", "Server version (value is always 1).", &|s, o| {
-        if let Some(st) = &s.status {
+        if let Some(st) = &s.probe.status {
             let _ = writeln!(
                 o,
                 "minecraft_server_info{{server=\"{}\",version=\"{}\",protocol=\"{}\"}} 1",
@@ -332,7 +181,7 @@ fn render(scrapes: &[Scrape]) -> String {
         }
     });
     family(&mut o, "minecraft_player_online", "1 for each player currently connected.", &|s, o| {
-        for p in s.status.iter().flat_map(|st| &st.players) {
+        for p in s.probe.status.iter().flat_map(|st| &st.players) {
             let _ = writeln!(o, "minecraft_player_online{{server=\"{}\",player=\"{}\"}} 1", esc(&s.target.name), esc(p));
         }
     });
@@ -347,9 +196,44 @@ fn collect(targets: &[Target], timeout: Duration) -> String {
     render(&scrapes)
 }
 
+/// Metrics about the exporter itself.
+fn render_self(servers: usize, health: ConfigHealth) -> String {
+    let mut o = String::new();
+    let mut gauge = |name: &str, help: &str, labels: &str, value: String| {
+        let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} gauge\n{name}{labels} {value}");
+    };
+    gauge(
+        "minecraft_exporter_build_info",
+        "Version of the running exporter (value is always 1).",
+        concat!("{version=\"", env!("CARGO_PKG_VERSION"), "\"}"),
+        "1".into(),
+    );
+    gauge(
+        "minecraft_exporter_config_last_reload_successful",
+        "0 while the config file is invalid and the previous server list is still in use.",
+        "",
+        (health.ok as u8).to_string(),
+    );
+    let loaded = health.loaded_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+    gauge(
+        "minecraft_exporter_config_last_reload_success_timestamp_seconds",
+        "When the config file was last read successfully (0 = never, or servers come from MC_SERVERS).",
+        "",
+        loaded.to_string(),
+    );
+    gauge("minecraft_exporter_config_servers", "Servers in the list currently in use.", "", servers.to_string());
+    o
+}
+
 // ---------- http ----------
 
 fn main() {
+    // Stop promptly when asked to (as PID 1 in a container the default is to ignore SIGTERM).
+    let _ = ctrlc::set_handler(|| {
+        eprintln!("minecraft-exporter stopping");
+        process::exit(0);
+    });
+
     let source = match env::var("MC_SERVERS").ok().filter(|v| !v.trim().is_empty()) {
         Some(spec) => match Config::from_env_spec(&spec) {
             Ok(cfg) => Source::Fixed(cfg.servers),
@@ -372,7 +256,7 @@ fn main() {
             process::exit(1);
         }
     };
-    eprintln!("minecraft-exporter listening on {listen}");
+    eprintln!("minecraft-exporter {} listening on {listen}", env!("CARGO_PKG_VERSION"));
     source.servers(); // load (and log) the config once at start
 
     let workers: Vec<_> = (0..4)
@@ -382,7 +266,13 @@ fn main() {
                 while let Ok(rq) = server.recv() {
                     let path = rq.url().split('?').next().unwrap_or("");
                     let (code, body) = match path {
-                        "/metrics" => (200, collect(&source.servers(), timeout)),
+                        "/metrics" => {
+                            let (servers, health) = source.current();
+                            let mut body = collect(&servers, timeout);
+                            body.push_str(&render_self(servers.len(), health));
+                            (200, body)
+                        }
+                        // Liveness: never contacts the Minecraft servers.
                         "/" | "/healthz" => (200, "minecraft-exporter: see /metrics\n".to_string()),
                         _ => (404, "not found\n".to_string()),
                     };
@@ -401,7 +291,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use mc_exporter_config::probe::{read_packet, send_packet, write_varint};
+    use std::net::{TcpListener, UdpSocket};
 
     const T: Duration = Duration::from_secs(2);
 
@@ -454,15 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn varint_roundtrip() {
-        for v in [0, 1, 127, 128, 255, 25565, i32::MAX, -1] {
-            let mut b = Vec::new();
-            write_varint(&mut b, v);
-            assert_eq!(read_varint(&mut &b[..]).unwrap(), v);
-        }
-    }
-
-    #[test]
     fn config_file_is_reloaded_on_change() {
         let dir = env::temp_dir().join(format!("mcx-exp-{}", process::id()));
         let path = dir.join("servers.toml");
@@ -473,9 +355,12 @@ mod tests {
         fs::write(&path, "[[servers]]\nname = \"a\"\nhost = \"h\"\n").unwrap();
         assert_eq!(src.servers(), [Target { name: "a".into(), host: "h".into(), port: 25565, query_port: None }]);
 
-        // A broken edit keeps the last good list.
+        // A broken edit keeps the last good list and is reported.
         fs::write(&path, "[[servers]]\nname = 12 oops").unwrap();
-        assert_eq!(src.servers().len(), 1);
+        let (servers, health) = src.current();
+        assert_eq!(servers.len(), 1);
+        assert!(!health.ok && health.loaded_at.is_some());
+        assert!(render_self(1, health).contains("minecraft_exporter_config_last_reload_successful 0\n"));
 
         fs::write(&path, "[[servers]]\nname = \"a\"\nhost = \"h\"\n\n[[servers]]\nname = \"b\"\nhost = \"h2\"\nport = 7\n").unwrap();
         let names: Vec<_> = src.servers().into_iter().map(|s| s.name).collect();

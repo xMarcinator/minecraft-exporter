@@ -9,7 +9,8 @@ editor for the list of servers.
 - **`gui/`** – optional desktop editor (built with [GPUI](https://www.gpui.rs/))
   that only edits that config file. It can import servers from a Minecraft
   installation.
-- **`config/`** – the config file format, shared by both.
+- **`config/`** – the config file format and the code that talks to a
+  Minecraft server, shared by both.
 - **`monitoring/`** – a Prometheus target file and a Grafana dashboard.
 
 The exporter needs nothing installed on the Minecraft server and no admin
@@ -25,11 +26,25 @@ access to it.
 | `minecraft_player_online` | `server`, `player` | 1 per connected player |
 | `minecraft_player_list_complete` | `server` | 1 if the names cover everyone online |
 | `minecraft_ping_latency_seconds` | `server` | status ping round trip |
+| `minecraft_probe_duration_seconds` | `server` | time spent contacting the server, including lookups and query |
 | `minecraft_server_info` | `server`, `version`, `protocol` | always 1 |
 
-Every scrape of `/metrics` pings each configured server once (the same status
+About the exporter itself:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `minecraft_exporter_build_info` | `version` | always 1 |
+| `minecraft_exporter_config_last_reload_successful` | | 0 while the config file is invalid and the previous list is in use |
+| `minecraft_exporter_config_last_reload_success_timestamp_seconds` | | when the config file was last read successfully |
+| `minecraft_exporter_config_servers` | | servers in the list in use |
+
+A scrape of `/metrics` pings each configured server once (the same status
 request a game client makes for its server list), so the scrape interval is
-also how often the Minecraft server is contacted.
+also the ping interval: point one Prometheus at it. `/healthz` answers without
+contacting any server, which makes it the path for liveness probes.
+
+Like the game client, the exporter follows a `_minecraft._tcp` SRV record when
+a server is given as a hostname on the default port.
 
 ### Player names: sample or full list
 
@@ -60,7 +75,8 @@ query_port = 25565       # optional, see above
 
 The exporter checks the file on every scrape and reloads it when it changed.
 A missing file means "no servers"; a file with a mistake in it is ignored and
-the last good list stays in use (the reason is logged).
+the last good list stays in use (the reason is logged, and
+`minecraft_exporter_config_last_reload_successful` drops to 0).
 
 Other settings (environment variables):
 
@@ -93,6 +109,9 @@ Addresses in the config are resolved from inside the container: for a server on
 the same machine use `host.containers.internal` (Podman) or
 `host.docker.internal` (Docker), not `localhost`.
 
+A published image is at `ghcr.io/xmarcinator/minecraft-exporter`. The exporter
+stops promptly on SIGTERM, so container and pod restarts are quick.
+
 ## The editor
 
 ```
@@ -107,7 +126,13 @@ does not need to be running.
 
 Servers are listed on the left and the selected one is edited on the right.
 Ticking **Get the full list with query** asks the server for every player name
-on its game port; a different `query_port` already in the file is kept.
+on its game port; **Use a different query port** sets another one. A field with
+a mistake says what is wrong underneath, and its server is marked in the list.
+
+**Test connection** pings the server as typed and shows whether it answered,
+the player count, version and latency, and whether query works. Ctrl+S saves,
+Enter moves to the next field, and closing the window with unsaved changes
+asks first.
 
 **Import from Minecraft** works in two steps. First choose an installation: the
 editor finds the vanilla launcher's `.minecraft`, Prism Launcher, MultiMC and
@@ -120,7 +145,8 @@ in-game list.
 The editor is a separate package with its own lockfile so the exporter never
 depends on GUI libraries. GPUI needs Rust 1.100 or newer; `gui/rust-toolchain.toml`
 pins it, and rustup installs it on first build. On Linux it needs the usual
-Wayland/X11, Vulkan and fontconfig development libraries.
+Wayland/X11, Vulkan and fontconfig development libraries. The IBM Plex fonts
+are bundled (`gui/assets/fonts`, SIL Open Font License).
 
 ## Prometheus and Grafana
 
